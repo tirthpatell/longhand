@@ -44,7 +44,7 @@ println!("{}", said.text);
 ```
 
 `engine.transcribe_live` gives the text of a recording that still goes on. Call it every half second or so with everything recorded so far: it keeps
-what it knows, and the text is always the one `transcribe` would give.
+what it knows, and the text is always the one `transcribe` would give for the same samples.
 
 ## Good to know
 

@@ -196,28 +196,77 @@ fn pieces_computed_together_are_as_if_alone() {
     assert_eq!(say(&engine, &long), alone.join(" "));
 }
 
+/// Like the real model it is mostly sure of the next token, so that a word list leaves much of the text alone.
+fn sure(name: &str) -> Folder {
+    let dir = small(name);
+    let sure = |name: &str, x: &mut [f32]| {
+        if name.ends_with("_decoder.final_norm.weight") {
+            x.iter_mut().for_each(|v| *v *= 6.0);
+        }
+    };
+    std::fs::write(dir.0.join("model.safetensors"), weights(sure)).unwrap();
+    dir
+}
+
 #[test]
 fn a_recording_that_goes_on_gives_the_same_text_as_a_whole() {
-    let dir = small("live");
-    let engine = Engine::load(&dir.0, &options(4)).unwrap();
     let mut long = noise(80 * split::RATE, 0.5);
     long.chunks_mut(3 * split::RATE).enumerate().for_each(|(i, c)| c.iter_mut().for_each(|v| *v *= 0.1 + (i % 5) as f32));
-    let list = ["A B", "Q", "XY"];
-    for phrases in [&[][..], &list] {
+    let ends = [1000, 16_000, 40_000, 40_000, 39_000, 90_000, 300_000, 555_000, 575_000, 700_000, 640_000, long.len()];
+    for dir in [small("live"), sure("live-sure")] {
+        let engine = Engine::load(&dir.0, &options(4)).unwrap();
+        for phrases in [&[][..], &["A B", "Q", "XY"]] {
+            let request = Request { phrases, ..Request::default() };
+            let mut live = Live::default();
+            for end in ends {
+                let whole = engine.transcribe(&long[..end], &request).unwrap();
+                let again = engine.transcribe_live(&long[..end], &request, &mut live).unwrap();
+                assert_eq!(again.text, whole.text, "after {end} samples");
+            }
+            // Nothing new was said.
+            assert_eq!(engine.transcribe_live(&long, &request, &mut live).unwrap().timings.tokens, 0);
+            // A wrong draft costs time, not words.
+            live.pieces.iter_mut().for_each(|p| p.1.iter_mut().step_by(3).for_each(|t| *t = (*t + 5) % 60));
+            live.pieces.iter_mut().for_each(|p| p.0.end -= 1);
+            assert_eq!(engine.transcribe_live(&long, &request, &mut live).unwrap().text, engine.transcribe(&long, &request).unwrap().text);
+            // Another list is not overlooked.
+            let other = Request { phrases: &["B", "C A"], ..Request::default() };
+            assert_eq!(engine.transcribe_live(&long, &other, &mut live).unwrap().text, engine.transcribe(&long, &other).unwrap().text);
+        }
+    }
+}
+
+#[test]
+fn a_draft_saves_steps_with_a_word_list_too() {
+    let dir = sure("steps");
+    let engine = Engine::load(&dir.0, &options(4)).unwrap();
+    let long = noise(30 * split::RATE, 0.5);
+    let run = |request: &Request<'_>, live: &mut Live| {
+        let work = Mutex::new((0, 0));
+        let count = |name: &str, x: &[f32]| {
+            if name == "step" {
+                let mut work = work.lock().unwrap();
+                *work = (work.0 + 1, work.1 + x[0] as usize);
+            }
+        };
+        let said = engine.run(&long, request, live, &count).unwrap();
+        (work.into_inner().unwrap(), said.text)
+    };
+    for phrases in [&[][..], &["A B", "Q", "XY"]] {
         let request = Request { phrases, ..Request::default() };
         let mut live = Live::default();
-        let ends = [1000, 16_000, 40_000, 40_000, 39_000, 90_000, 300_000, 555_000, 575_000, 700_000, 640_000, long.len()];
-        for end in ends {
-            let whole = engine.transcribe(&long[..end], &request).unwrap();
-            let again = engine.transcribe_live(&long[..end], &request, &mut live).unwrap();
-            assert_eq!(again.text, whole.text, "after {end} samples");
-        }
-        // Nothing new was said.
-        assert_eq!(engine.transcribe_live(&long, &request, &mut live).unwrap().timings.tokens, 0);
-        // A wrong draft costs time, not words.
-        live.pieces.iter_mut().for_each(|p| p.1.iter_mut().step_by(3).for_each(|t| *t = (*t + 5) % 60));
-        live.pieces.iter_mut().for_each(|p| p.0.end -= 1);
-        assert_eq!(engine.transcribe_live(&long, &request, &mut live).unwrap().text, engine.transcribe(&long, &request).unwrap().text);
+        let ((steps, rows), text) = run(&request, &mut live);
+        live.pieces[0].0.end -= 1;
+        let draft = live.clone();
+        let ((fewer, _), same) = run(&request, &mut live);
+        assert_eq!(same, text);
+        assert!(steps > 50 && fewer * 3 < steps, "{steps} steps, {fewer} with a draft");
+        // One that is wrong all over costs little.
+        live = draft;
+        live.pieces[0].1.iter_mut().skip(2).step_by(3).for_each(|t| *t = (*t + 5) % 60);
+        let ((_, more), same) = run(&request, &mut live);
+        assert_eq!(same, text);
+        assert!(more < rows * 3, "{rows} rows, {more} with a wrong draft");
     }
 }
 

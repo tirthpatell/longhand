@@ -84,11 +84,17 @@ struct Guide<'a> {
     draft: &'a [u32],
     /// Where the draft goes on, if the last tokens were found in it.
     at: Option<usize>,
+    /// How many of its tokens are worth checking next: few after a wrong one, soon all again.
+    reach: usize,
 }
 
 impl Guide<'_> {
+    fn new(draft: &[u32]) -> Guide<'_> {
+        Guide { draft, at: Some(0), reach: AHEAD }
+    }
+
     fn ahead(&self, most: usize) -> &[u32] {
-        self.at.map_or(&[], |at| &self.draft[at..self.draft.len().min(at + most)])
+        self.at.map_or(&[], |at| &self.draft[at..self.draft.len().min(at + most.min(self.reach))])
     }
 
     /// The path now ends with these tokens.
@@ -96,7 +102,11 @@ impl Guide<'_> {
         let Some(&last) = tokens.last() else { return };
         if let Some(at) = self.at.filter(|&at| self.draft.get(at) == Some(&last)) {
             self.at = Some(at + 1);
+            self.reach = (self.reach * 2).min(AHEAD);
             return;
+        }
+        if self.at.is_some() {
+            self.reach = (self.reach / 4).max(1);
         }
         // After a difference it goes on where the last two tokens stand in the draft, at about the same place.
         let [.., a, b] = *tokens else { return self.at = None };
@@ -116,17 +126,18 @@ pub fn write(isa: Isa, pool: &mut Pool, model: &Model, encoded: &Encoded, order:
     let rows = (clips * order.prompt.len()).max(clips * paths) + clips * ahead;
     let mut run = Run::new(isa, pool, model, encoded, clips * paths, room, rows)?;
     let mut searches: Vec<Search> = order.most.iter().map(|&most| Search::new(order.phrases, model.config.end, most, order.goes_on)).collect();
-    let mut guides: Vec<Guide> = (0..clips).map(|c| Guide { draft: order.drafts.get(c).copied().unwrap_or_default(), at: Some(0) }).collect();
+    let mut guides: Vec<Guide> = (0..clips).map(|c| Guide::new(order.drafts.get(c).copied().unwrap_or_default())).collect();
     let is_live = |s: &Search| s.live().next().is_some();
     let mut tokens = Vec::new();
     for clip in (0..clips).filter(|&c| is_live(&searches[c])) {
-        let said = guides[clip].ahead(order.most[clip].saturating_sub(1).min(AHEAD));
+        let said = guides[clip].ahead(order.most[clip].saturating_sub(1));
         let first = order.prompt.iter().chain(said).enumerate();
         tokens.extend(first.map(|(position, &id)| Token { clip, slot: clip * paths, position, id, asks: position + 1 >= order.prompt.len() }));
     }
     let mut step = 0;
     while !tokens.is_empty() {
         cancel.check()?;
+        probe("step", &[tokens.len() as f32]);
         let best = run.step(&tokens, paths > 1, step, probe);
         step += 1;
         let mut done = 0;
@@ -166,7 +177,7 @@ pub fn write(isa: Isa, pool: &mut Pool, model: &Model, encoded: &Encoded, order:
                 let position = order.prompt.len() + p.tokens.len() - 1;
                 next.push(Token { clip, slot, position, id, asks: true });
                 if alone && !p.is_held() {
-                    let ahead = guides[clip].ahead((order.most[clip] - p.tokens.len()).min(AHEAD));
+                    let ahead = guides[clip].ahead(order.most[clip] - p.tokens.len());
                     next.extend(ahead.iter().enumerate().map(|(i, &id)| Token { clip, slot, position: position + 1 + i, id, asks: true }));
                 }
             }

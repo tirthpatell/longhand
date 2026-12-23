@@ -91,6 +91,8 @@ pub struct Transcript {
 pub struct Live {
     /// Each piece and its tokens.
     pieces: Vec<(Range<usize>, Vec<u32>)>,
+    /// The prompt and phrases they were written with.
+    asked: (Vec<u32>, Vec<String>),
 }
 
 /// The sets of CPU instructions the engine can use here, slowest first. All of them give the same text.
@@ -148,7 +150,7 @@ impl Engine {
     }
 
     /// The text so far of a recording that goes on: the same as [`Engine::transcribe`] gives for these samples, but faster if `live` is
-    /// kept from call to call. Each call gets the recording from its beginning, with the same request.
+    /// kept from call to call. Each call gets the recording from its beginning; what was in it before must not change.
     pub fn transcribe_live(&self, samples: &[f32], request: &Request<'_>, live: &mut Live) -> Result<Transcript> {
         self.run(samples, request, live, &|_, _| {})
     }
@@ -171,10 +173,13 @@ impl Engine {
         let mut timings = Timings::default();
         let sounds = |r: &Range<usize>| r.len() >= SHORTEST && samples[r.clone()].iter().any(|v| v.abs() > FAINTEST);
         let ranges = split::pieces(&samples).into_iter().filter(sounds);
+        // Text written with another list or language is only a draft.
+        let asked = (prompt.to_vec(), request.phrases.iter().map(|p| p.to_string()).collect());
+        let is_same = live.asked == asked;
         let mut pieces: Vec<(Range<usize>, Vec<u32>)> = Vec::new();
         let mut open = Vec::new();
         for r in ranges {
-            let known = live.pieces.iter().find(|p| p.0 == r).map(|p| p.1.clone());
+            let known = live.pieces.iter().find(|p| is_same && p.0 == r).map(|p| p.1.clone());
             if known.is_none() {
                 open.push(pieces.len());
             }
@@ -206,7 +211,7 @@ impl Engine {
             open.iter().zip(out).for_each(|(&i, tokens)| pieces[i].1 = tokens);
         }
         let texts: Vec<String> = pieces.iter().map(|p| self.tokens.text(&p.1)).filter(|t| !t.is_empty()).collect();
-        live.pieces = pieces;
+        *live = Live { pieces, asked };
         let spaceless = request.language.map_or_else(|| tokens::is_chinese_or_japanese(&texts), |l| matches!(l, "ja" | "zh"));
         let gap = if spaceless { "" } else { " " };
         Ok(Transcript { text: texts.join(gap), timings })
