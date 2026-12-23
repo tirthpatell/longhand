@@ -22,7 +22,7 @@ Times real time on the same desktop CPU with 8 threads; all five made the same n
 Take a program from the [releases](https://github.com/tirthpatell/longhand/releases), or build it with Rust 1.90 or newer:
 
 ```sh
-cargo install --git https://github.com/tirthpatell/longhand
+cargo install longhand
 hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir nano
 
 longhand nano clip.wav
@@ -31,7 +31,7 @@ ffmpeg -loglevel error -i talk.mp3 -ar 16000 -ac 1 -f wav - | longhand nano -
 
 It reads WAV with 16,000 samples a second; ffmpeg makes that from anything else. `longhand --help` lists the options.
 
-As a library, with `longhand = { git = "https://github.com/tirthpatell/longhand" }` in `Cargo.toml`:
+As a library, after `cargo add longhand`:
 
 ```rust
 use longhand::{Engine, Options, Request};
