@@ -197,6 +197,31 @@ fn pieces_computed_together_are_as_if_alone() {
 }
 
 #[test]
+fn a_recording_that_goes_on_gives_the_same_text_as_a_whole() {
+    let dir = small("live");
+    let engine = Engine::load(&dir.0, &options(4)).unwrap();
+    let mut long = noise(80 * split::RATE, 0.5);
+    long.chunks_mut(3 * split::RATE).enumerate().for_each(|(i, c)| c.iter_mut().for_each(|v| *v *= 0.1 + (i % 5) as f32));
+    let list = ["A B", "Q", "XY"];
+    for phrases in [&[][..], &list] {
+        let request = Request { phrases, ..Request::default() };
+        let mut live = Live::default();
+        let ends = [1000, 16_000, 40_000, 40_000, 39_000, 90_000, 300_000, 555_000, 575_000, 700_000, 640_000, long.len()];
+        for end in ends {
+            let whole = engine.transcribe(&long[..end], &request).unwrap();
+            let again = engine.transcribe_live(&long[..end], &request, &mut live).unwrap();
+            assert_eq!(again.text, whole.text, "after {end} samples");
+        }
+        // Nothing new was said.
+        assert_eq!(engine.transcribe_live(&long, &request, &mut live).unwrap().timings.tokens, 0);
+        // A wrong draft costs time, not words.
+        live.pieces.iter_mut().for_each(|p| p.1.iter_mut().step_by(3).for_each(|t| *t = (*t + 5) % 60));
+        live.pieces.iter_mut().for_each(|p| p.0.end -= 1);
+        assert_eq!(engine.transcribe_live(&long, &request, &mut live).unwrap().text, engine.transcribe(&long, &request).unwrap().text);
+    }
+}
+
+#[test]
 fn a_copied_past_is_the_same() {
     let dir = small("copies");
     let engine = Engine::load(&dir.0, &options(3)).unwrap();

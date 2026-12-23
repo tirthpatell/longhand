@@ -18,6 +18,8 @@ struct Token {
     slot: usize,
     position: usize,
     id: u32,
+    /// Whether what follows it is asked for.
+    asks: bool,
 }
 
 /// Keys and values of the self-attention.
@@ -70,6 +72,38 @@ pub struct Order<'a> {
     pub goes_on: &'a dyn Fn(u32) -> bool,
     /// Tokens for each clip at most.
     pub most: &'a [usize],
+    /// What each clip probably says. It changes only the time it takes: many tokens are checked in one step.
+    pub drafts: &'a [&'a [u32]],
+}
+
+/// Tokens of a draft checked in one step.
+const AHEAD: usize = 24;
+
+/// Follows a draft next to the tokens really chosen.
+struct Guide<'a> {
+    draft: &'a [u32],
+    /// Where the draft goes on, if the last tokens were found in it.
+    at: Option<usize>,
+}
+
+impl Guide<'_> {
+    fn ahead(&self, most: usize) -> &[u32] {
+        self.at.map_or(&[], |at| &self.draft[at..self.draft.len().min(at + most)])
+    }
+
+    /// The path now ends with these tokens.
+    fn follow(&mut self, tokens: &[u32]) {
+        let Some(&last) = tokens.last() else { return };
+        if let Some(at) = self.at.filter(|&at| self.draft.get(at) == Some(&last)) {
+            self.at = Some(at + 1);
+            return;
+        }
+        // After a difference it goes on where the last two tokens stand in the draft, at about the same place.
+        let [.., a, b] = *tokens else { return self.at = None };
+        let near = |end: &usize| end.abs_diff(tokens.len());
+        let found = self.draft.windows(2).enumerate().filter(|(_, w)| **w == [a, b]).map(|(i, _)| i + 2);
+        self.at = found.min_by_key(near);
+    }
 }
 
 /// The tokens of each clip.
@@ -78,12 +112,17 @@ pub fn write(isa: Isa, pool: &mut Pool, model: &Model, encoded: &Encoded, order:
     let clips = encoded.clips.len();
     let paths = if order.phrases.is_empty() { 1 } else { PATHS };
     let room = order.prompt.len() + order.most.iter().max().copied().unwrap_or(0);
-    let mut run = Run::new(isa, pool, model, encoded, clips * paths, room, (clips * order.prompt.len()).max(clips * paths))?;
+    let ahead = if order.drafts.iter().any(|d| !d.is_empty()) { AHEAD } else { 0 };
+    let rows = (clips * order.prompt.len()).max(clips * paths) + clips * ahead;
+    let mut run = Run::new(isa, pool, model, encoded, clips * paths, room, rows)?;
     let mut searches: Vec<Search> = order.most.iter().map(|&most| Search::new(order.phrases, model.config.end, most, order.goes_on)).collect();
+    let mut guides: Vec<Guide> = (0..clips).map(|c| Guide { draft: order.drafts.get(c).copied().unwrap_or_default(), at: Some(0) }).collect();
     let is_live = |s: &Search| s.live().next().is_some();
     let mut tokens = Vec::new();
     for clip in (0..clips).filter(|&c| is_live(&searches[c])) {
-        tokens.extend(order.prompt.iter().enumerate().map(|(position, &id)| Token { clip, slot: clip * paths, position, id }));
+        let said = guides[clip].ahead(order.most[clip].saturating_sub(1).min(AHEAD));
+        let first = order.prompt.iter().chain(said).enumerate();
+        tokens.extend(first.map(|(position, &id)| Token { clip, slot: clip * paths, position, id, asks: position + 1 >= order.prompt.len() }));
     }
     let mut step = 0;
     while !tokens.is_empty() {
@@ -93,20 +132,44 @@ pub fn write(isa: Isa, pool: &mut Pool, model: &Model, encoded: &Encoded, order:
         let mut done = 0;
         let mut next = Vec::new();
         for (clip, search) in searches.iter_mut().enumerate() {
-            let rows = done..done + search.live().count();
+            let asked = tokens.iter().filter(|t| t.clip == clip && t.asks).count();
+            let rows = done..done + asked;
             done = rows.end;
             let logits = &run.logits[..size.vocab / STRIP * best.len()];
             let said: Vec<Said> = rows.map(|row| Said { logits, rows: best.len(), row, best: best[row] }).collect();
-            let copies = search.advance(&said);
-            // A path's memory lacks its last token, which is computed with the next step.
-            let kept = order.prompt.len() + search.live().map(|p| p.tokens.len()).max().unwrap_or(1) - 1;
-            for c in copies {
-                run.memory.copy(&size, clip * paths + c.from, clip * paths + c.to, kept);
+            // One token on every path, or several of the draft on the only one.
+            let mut said = &said[..];
+            while !said.is_empty() {
+                let paths_before = search.live().count();
+                let copies = search.advance(&said[..paths_before]);
+                said = &said[paths_before..];
+                // A path's memory lacks its last token, which is computed with the next step.
+                let kept = order.prompt.len() + search.live().map(|p| p.tokens.len()).max().unwrap_or(1) - 1;
+                for c in &copies {
+                    run.memory.copy(&size, clip * paths + c.from, clip * paths + c.to, kept);
+                }
+                let mut live = search.live();
+                let (Some(only), None) = (live.next(), live.next()) else {
+                    guides[clip].at = None;
+                    break;
+                };
+                let guessed = guides[clip].ahead(1).first() == only.tokens.last();
+                guides[clip].follow(&only.tokens);
+                if !guessed || !copies.is_empty() {
+                    break;
+                }
             }
-            next.extend(search.live().filter_map(|p| {
-                let id = *p.tokens.last()?;
-                Some(Token { clip, slot: clip * paths + p.slot, position: order.prompt.len() + p.tokens.len() - 1, id })
-            }));
+            let alone = search.live().count() == 1;
+            for p in search.live() {
+                let Some(&id) = p.tokens.last() else { continue };
+                let slot = clip * paths + p.slot;
+                let position = order.prompt.len() + p.tokens.len() - 1;
+                next.push(Token { clip, slot, position, id, asks: true });
+                if alone && !p.is_held() {
+                    let ahead = guides[clip].ahead((order.most[clip] - p.tokens.len()).min(AHEAD));
+                    next.extend(ahead.iter().enumerate().map(|(i, &id)| Token { clip, slot, position: position + 1 + i, id, asks: true }));
+                }
+            }
         }
         tokens = next;
     }
@@ -223,8 +286,8 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// Computes these tokens and returns the likeliest next one after the last token of each path. The probabilities are only worked out
-    /// if `weigh` is set.
+    /// Computes these tokens and returns the likeliest next one after each that asks. The probabilities are only worked out if `weigh` is
+    /// set.
     fn step(&mut self, tokens: &[Token], weigh: bool, number: usize, probe: Probe<'_>) -> Vec<Best> {
         let (isa, model) = (self.isa, self.model);
         let (rows, width) = (tokens.len(), model.config.decoder.width);
@@ -234,7 +297,7 @@ impl<'a> Run<'a> {
         for (i, layer) in model.decoder.iter().enumerate() {
             self.layer(i, layer, tokens);
         }
-        let last: Vec<usize> = (0..rows).filter(|&i| i + 1 == rows || tokens[i + 1].slot != tokens[i].slot).collect();
+        let last: Vec<usize> = (0..rows).filter(|&i| tokens[i].asks).collect();
         for (row, &from) in last.iter().enumerate() {
             let to = &mut self.feed.parts(last.len(), width, last.len()).take_all();
             isa.run(Normed { x: &self.x[from * width..][..width], norm: &model.decoder_norm, row, tmp: &mut self.row, to });
@@ -559,14 +622,14 @@ impl Kernel for Turned<'_> {
 #[cfg(test)]
 pub fn test_copies(isa: Isa, pool: &mut Pool, model: &Model, encoded: &Encoded) {
     let size = model.config.decoder;
-    let token = |slot: usize, position: usize| Token { clip: 0, slot, position, id: (position * 7 % 50) as u32 };
+    let token = |slot: usize, position: usize, last: usize| Token { clip: 0, slot, position, id: (position * 7 % 50) as u32, asks: position == last };
     let mut run = Run::new(isa, pool, model, encoded, 4, 40, 24).unwrap();
     for position in 0..19 {
-        run.step(&[token(1, position)], true, 0, &|_, _| {});
+        run.step(&[token(1, position, position)], true, 0, &|_, _| {});
     }
     run.memory.copy(&size, 1, 3, 19);
-    let fresh = (0..20).map(|position| token(2, position));
-    let tokens: Vec<Token> = [token(1, 19)].into_iter().chain(fresh).chain([token(3, 19)]).collect();
+    let fresh = (0..20).map(|position| token(2, position, 19));
+    let tokens: Vec<Token> = [token(1, 19, 19)].into_iter().chain(fresh).chain([token(3, 19, 19)]).collect();
     let best = run.step(&tokens, true, 0, &|_, _| {});
     let row = |row: usize| -> Vec<u32> { run.logits.chunks_exact(3).take(size.vocab / STRIP).flat_map(|s| s[row].map(f32::to_bits)).collect() };
     assert!(row(0) == row(1) && row(1) == row(2));

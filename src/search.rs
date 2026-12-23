@@ -86,6 +86,10 @@ pub struct Path {
 }
 
 impl Path {
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
     fn score(&self) -> f32 {
         self.scores.last().copied().unwrap_or(0.0)
     }

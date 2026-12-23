@@ -35,6 +35,7 @@ pub use tokens::LANGUAGES;
 
 use native::{Isa, Pool};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -83,6 +84,13 @@ pub struct Request<'a> {
 pub struct Transcript {
     pub text: String,
     pub timings: Timings,
+}
+
+/// What is known so far of a recording that goes on, for [`Engine::transcribe_live`].
+#[derive(Clone, Debug, Default)]
+pub struct Live {
+    /// Each piece and its tokens.
+    pieces: Vec<(Range<usize>, Vec<u32>)>,
 }
 
 /// The sets of CPU instructions the engine can use here, slowest first. All of them give the same text.
@@ -139,8 +147,18 @@ impl Engine {
         self.probe(samples, request, &|_, _| {})
     }
 
+    /// The text so far of a recording that goes on: the same as [`Engine::transcribe`] gives for these samples, but faster if `live` is
+    /// kept from call to call. Each call gets the recording from its beginning, with the same request.
+    pub fn transcribe_live(&self, samples: &[f32], request: &Request<'_>, live: &mut Live) -> Result<Transcript> {
+        self.run(samples, request, live, &|_, _| {})
+    }
+
     #[doc(hidden)]
     pub fn probe(&self, samples: &[f32], request: &Request<'_>, probe: Probe<'_>) -> Result<Transcript> {
+        self.run(samples, request, &mut Live::default(), probe)
+    }
+
+    fn run(&self, samples: &[f32], request: &Request<'_>, live: &mut Live, probe: Probe<'_>) -> Result<Transcript> {
         if let Some(language) = request.language.filter(|l| !LANGUAGES.contains(l)) {
             return Err(Error::Request(format!("the model does not know the language {language:?}, only {}", LANGUAGES.join(", "))));
         }
@@ -151,15 +169,24 @@ impl Engine {
         let prompt = self.tokens.prompt(request.language, request.verbatim).ok_or(Error::Internal("the model lacks a mark for the prompt"))?;
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let mut timings = Timings::default();
-        let mut texts = Vec::new();
-        let sounds = |p: &&[f32]| p.len() >= SHORTEST && p.iter().any(|v| v.abs() > FAINTEST);
-        let pieces: Vec<&[f32]> = split::pieces(&samples).into_iter().map(|r| &samples[r]).filter(sounds).collect();
-        for clips in pieces.chunks(TOGETHER) {
+        let sounds = |r: &Range<usize>| r.len() >= SHORTEST && samples[r.clone()].iter().any(|v| v.abs() > FAINTEST);
+        let ranges = split::pieces(&samples).into_iter().filter(sounds);
+        let mut pieces: Vec<(Range<usize>, Vec<u32>)> = Vec::new();
+        let mut open = Vec::new();
+        for r in ranges {
+            let known = live.pieces.iter().find(|p| p.0 == r).map(|p| p.1.clone());
+            if known.is_none() {
+                open.push(pieces.len());
+            }
+            pieces.push((r, known.unwrap_or_default()));
+        }
+        for open in open.chunks(TOGETHER) {
             cancel.check()?;
             let start = Instant::now();
+            let clips: Vec<&[f32]> = open.iter().map(|&i| &samples[pieces[i].0.clone()]).collect();
             let frames: Vec<usize> = clips.iter().map(|c| features::frames(c.len())).collect();
             let mut sound = flow::alloc(frames.iter().sum::<usize>() * features::MELS)?;
-            self.mel.compute(self.isa, &mut pool, clips, &mut sound);
+            self.mel.compute(self.isa, &mut pool, &clips, &mut sound);
             probe("features", &sound);
             timings.features += start.elapsed();
             let start = Instant::now();
@@ -169,12 +196,17 @@ impl Engine {
             // Nobody says more than one token per encoder frame, 12 a second; a model that got stuck in a loop would.
             let most: Vec<usize> = encoded.clips.iter().map(|c| c.len() + 8).collect();
             let goes_on = |t| self.tokens.goes_on(t);
-            let order = decoder::Order { prompt: &prompt, phrases: &phrases, goes_on: &goes_on, most: &most };
+            // The same piece when it was shorter.
+            let draft = |&i: &usize| live.pieces.iter().find(|p| p.0.start == pieces[i].0.start).map_or(&[][..], |p| &p.1);
+            let drafts: Vec<&[u32]> = open.iter().map(draft).collect();
+            let order = decoder::Order { prompt: &prompt, phrases: &phrases, goes_on: &goes_on, most: &most, drafts: &drafts };
             let out = decoder::write(self.isa, &mut pool, &self.model, &encoded, &order, cancel, probe)?;
             timings.decoder += start.elapsed();
             timings.tokens += out.iter().map(Vec::len).sum::<usize>();
-            texts.extend(out.iter().map(|t| self.tokens.text(t)).filter(|t| !t.is_empty()));
+            open.iter().zip(out).for_each(|(&i, tokens)| pieces[i].1 = tokens);
         }
+        let texts: Vec<String> = pieces.iter().map(|p| self.tokens.text(&p.1)).filter(|t| !t.is_empty()).collect();
+        live.pieces = pieces;
         let spaceless = request.language.map_or_else(|| tokens::is_chinese_or_japanese(&texts), |l| matches!(l, "ja" | "zh"));
         let gap = if spaceless { "" } else { " " };
         Ok(Transcript { text: texts.join(gap), timings })
