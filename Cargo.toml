@@ -1,0 +1,32 @@
+[package]
+name = "longhand"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Fast speech recognition on the CPU with Cohere Transcribe 2.0, in Rust"
+license = "Apache-2.0"
+repository = "https://github.com/tirthpatell/longhand"
+keywords = ["speech", "transcription", "asr", "speech-to-text", "cpu"]
+categories = ["multimedia::audio", "science", "command-line-utilities"]
+exclude = [".github", "assets"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.clippy]
+# The suggested forms read worse where both sides of a zip are chunked.
+chunks_exact_to_as_chunks = "allow"
+manual_is_multiple_of = "allow"
+needless_range_loop = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# The arithmetic is too slow unoptimised, also for tests.
+[profile.dev]
+opt-level = 2
