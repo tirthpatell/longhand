@@ -43,13 +43,16 @@ let said = engine.transcribe(&samples, &request)?;
 println!("{}", said.text);
 ```
 
+`engine.transcribe_live` gives the text of a recording that still goes on. Call it every half second or so with everything recorded so far: it keeps
+what it knows, and the text is always the one `transcribe` would give.
+
 ## Good to know
 
 - Linux, macOS and Windows. It uses AVX2, AVX-VNNI or AVX-512 VNNI on Intel and AMD, and NEON with dot products or I8MM on ARM. The text is the
   same on all of them, bit for bit.
 - Nano needs 0.5 GB of memory, 2B 2.2 GB.
 - Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish and Vietnamese.
-- Not included: GPUs, times per word, and text while someone is still speaking.
+- Not included: GPUs and times per word.
 
 [How it works](docs/design.md) · [Apache 2.0](LICENSE). The models are Cohere's, under the same license, and not part of this repository.
 This project is not connected with Cohere.

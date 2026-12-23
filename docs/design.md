@@ -19,6 +19,9 @@ Most of the speed comes from four things:
 - Threads stay awake for a moment between the many tiny jobs of the decoder, and each always computes the same part, whose weights then stay in
   its own cache.
 
+A recording that goes on is computed from its beginning each time, but the last text serves as a draft: the decoder checks up to 24 of its tokens
+in one step and writes only what has changed. Pieces of 35 s that are over are not computed again.
+
 An engine works on one recording at a time; calls from several threads wait for each other.
 
 ## Working on it
