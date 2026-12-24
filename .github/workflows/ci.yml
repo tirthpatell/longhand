@@ -2,8 +2,10 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore: [README.md, LICENSE, 'docs/**', 'assets/**']
   push:
     branches: [main]
+    paths-ignore: [README.md, LICENSE, 'docs/**', 'assets/**']
   workflow_dispatch:
 
 permissions:
@@ -16,8 +18,27 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # Enough for backtraces; full debug info takes a third of the build time.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Clippy only checks, so one machine does it for the code of all four systems.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc
+      - run: cargo fmt --check
+      - run: >
+          cargo clippy --all-targets
+          --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+          --target aarch64-apple-darwin --target x86_64-pc-windows-msvc
+          -- -D warnings
+
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -29,10 +50,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      # Which CPU instructions this machine could test
-      - run: cargo test --quiet every_level -- --nocapture
-      - run: cargo test
+      # Also prints which CPU instructions this machine could test
+      - run: cargo test --lib -- --show-output
+      # The engine is only linked here, not run: building it optimised a second time would take as long as the first.
+      - run: |
+          cargo test --bins --examples --config profile.dev.package.longhand.opt-level=0
+          cargo test --doc --config profile.dev.package.longhand.opt-level=0
